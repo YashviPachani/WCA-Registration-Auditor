@@ -1,18 +1,34 @@
-venv/
+# Python
 __pycache__/
-*.pyc
-.env
-.vscode/
-report.xlsx
-*.xlsx
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and credentials
+.streamlit/secrets.toml
 credentials.json
-data/screenshots_cache/
-data/payment_verification_cache.json
-data/raw/*.csv
-data/raw/*.xlsx
-data/processed/*.csv
-data/processed/*.xlsx
-!data/raw/wca_sample.csv
-!data/raw/form_sample.csv
-data/screenshots
-data/processed/*.csv
+token.json
+*.pem
+*.key
+
+# Local data and participant information
+data/
+screenshots/
+screenshots_cache/
+payment_verification_cache.json
+
+# Environment files
+.env
+.env.*
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+
+images/

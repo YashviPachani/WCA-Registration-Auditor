@@ -14,10 +14,14 @@ def load_file(file):
 
 
 def clean_name(name):
+    if pd.isna(name):
+        return ""
     return str(name).strip().lower()
 
 
 def clean_email(email):
+    if pd.isna(email):
+        return ""
     return str(email).strip().lower()
 
 
@@ -75,34 +79,53 @@ def merge_duplicate_submissions(df):
     """Merge multiple form submissions by same person — combine events and sum payments."""
 
     df = df.copy()
-    amount_col = get_amount_column(df)
-    screenshot_col = get_screenshot_column(df)  # ← THIS LINE — check if it's missing
 
-    df["_group_key"] = df.apply(
-        lambda row: (
-            str(row["WCA ID (if available)"]).strip().upper()
-            if pd.notna(row["WCA ID (if available)"])
-            and str(row["WCA ID (if available)"]).strip().upper() not in ["", "NAN"]
-            else row["Participant Name"].strip().lower()
-        ),
-        axis=1,
-    )
+    # Remove completely empty rows
+    df = df.dropna(how="all").copy()
+
+    amount_col = get_amount_column(df)
+    screenshot_col = get_screenshot_column(df)
+
+    def create_group_key(row):
+        wca_id = row.get("WCA ID (if available)")
+
+        if pd.notna(wca_id):
+            wca_id = str(wca_id).strip().upper()
+            if wca_id and wca_id != "NAN":
+                return f"WCA:{wca_id}"
+
+        name = clean_name(row.get("Participant Name"))
+
+        if name:
+            return f"NAME:{name}"
+
+        # Keep unidentified submissions separate
+        return f"UNKNOWN:{row.name}"
+
+    df["_group_key"] = df.apply(create_group_key, axis=1)
 
     merged_rows = []
+
     for key, group in df.groupby("_group_key", sort=False):
         base = group.iloc[0].to_dict()
 
         all_events = []
+
         for _, row in group.iterrows():
             events = clean_events(
-                str(row.get("Events you wish to participate in:", ""))
+                row.get("Events you wish to participate in:")
             )
             all_events.extend(events)
+
         base["events_form"] = list(dict.fromkeys(all_events))
 
-        base["amount_paid"] = pd.to_numeric(group[amount_col], errors="coerce").sum()
+        base["amount_paid"] = pd.to_numeric(
+            group[amount_col], errors="coerce"
+        ).sum()
 
-        base["screenshot_links"] = list(group[screenshot_col].dropna())
+        base["screenshot_links"] = list(
+            group[screenshot_col].dropna()
+        )
 
         merged_rows.append(base)
 
@@ -178,27 +201,35 @@ def get_amount_column(df):
 
 
 def prepare_form_dataframe(df):
-    df = df.rename(
-        columns={
-            next(
-                col for col in df.columns if "attach the screenshot" in col.lower()
-            ): "screenshot_link"
-        }
-    )
+
+    df = df.copy()
+
+    # Remove completely empty rows
+    df = df.dropna(how="all").copy()
+
+    # Sort latest submissions first
     if "Timestamp" in df.columns:
         df = df.sort_values("Timestamp", ascending=False)
 
-    df = merge_duplicate_submissions(df)
-
+    # Detect screenshot column
     screenshot_col = get_screenshot_column(df)
+
+    # Standardise screenshot column name
+    if screenshot_col != "screenshot_link":
+        df = df.rename(
+            columns={screenshot_col: "screenshot_link"}
+        )
+
+    # Merge duplicate submissions
+    df = merge_duplicate_submissions(df)
 
     return pd.DataFrame({
         "wca_id": df["WCA ID (if available)"],
-        "name": df["Participant Name"].str.strip().str.lower(),
-        "email": df["E-mail ID:"].str.strip().str.lower(),
+        "name": df["Participant Name"].map(clean_name),
+        "email": df["E-mail ID:"].map(clean_email),
         "events_form": df["events_form"],
         "amount_paid": df["amount_paid"],
-        "screenshot_links": df["screenshot_links"],  # ← add this line
+        "screenshot_links": df["screenshot_links"],
     })
 
 
