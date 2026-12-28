@@ -1,37 +1,36 @@
 import pandas as pd
 
-BASE_FEE = 300
-PER_EVENT_FEE = 50
-FREE_EVENTS = 1  # first event included in base fee
+
+def calculate_expected_fee(num_events: int, fee_config: dict) -> int:
+    """Calculate expected fee using organizer-provided fee configuration."""
+    return int(fee_config.get(num_events, 0))
 
 
-def calculate_expected_fee(num_events: int) -> int:
-    if num_events >= 1 and num_events <= 3:
-        return 600
-    elif num_events >= 4 and num_events <= 6:
-        return 800
-    else:
-        return 0
+def verify_payment(matched_df, fee_config):
+    """Check payments for participants present in both WCA and Form."""
 
-
-def verify_payment(matched_df):
-    """Only check payment for people who are present in both WCA and form."""
     both = matched_df[
-        ~matched_df["missing_in_wca"] & ~matched_df["missing_in_form"]
+        ~matched_df["missing_in_wca"] &
+        ~matched_df["missing_in_form"]
     ].copy()
+
     results = []
 
     for _, row in both.iterrows():
         num_events = (
-            len(row["events_form"]) if isinstance(row["events_form"], list) else 0
+            len(row["events_form"])
+            if isinstance(row["events_form"], list)
+            else 0
         )
-        expected = calculate_expected_fee(num_events)
-        paid = row.get("amount_paid", None)
+
+        expected = calculate_expected_fee(num_events, fee_config)
+        paid = row.get("amount_paid")
 
         if pd.isna(paid):
             status = "UNKNOWN"
         else:
             diff = int(paid) - expected
+
             if diff == 0:
                 status = "VERIFIED"
             elif diff < 0:

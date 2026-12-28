@@ -8,6 +8,7 @@ Caches both downloaded images and OCR results so re-running the audit
 on an updated participant list only processes NEW people.
 """
 
+from linecache import cache
 import os
 import re
 import json
@@ -17,6 +18,7 @@ from src.drive_reader import download_file, extract_file_id
 
 SCREENSHOTS_DIR = "data/screenshots_cache"
 RESULTS_CACHE_PATH = "data/payment_verification_cache.json"
+
 
 reader = easyocr.Reader(["en"], gpu=False)
 
@@ -96,24 +98,30 @@ def preprocess(image_path):
 def extract_text_with_positions(image_path):
     """
     Run EasyOCR on the full preprocessed image and return text fragments
-    along with their vertical (y) position, so we can prioritize matches
-    found higher up on screen (amount is rarely in the bottom 20%, where
-    transaction IDs/bank details usually sit).
+    along with their vertical (y) and horizontal (x0, x1) position, so we
+    can prioritize matches found higher up on screen (amount is rarely in
+    the bottom 20%, where transaction IDs/bank details usually sit), and
+    so we can detect fragments that are pieces of a long digit sequence
+    (phone numbers, UPI reference/transaction IDs) split across the same
+    line by the OCR — see filter_long_number_fragments().
     """
     img = preprocess(image_path)
     if img is None:
         return []
 
     result = reader.readtext(img, detail=1)  # detail=1 gives bounding boxes
-    img_height = img.shape[0]
+    img_height, img_width = img.shape[0], img.shape[1]
 
     fragments = []
     for bbox, text, conf in result:
         # bbox is 4 corner points; average y-coordinate gives vertical position
         y_coords = [point[1] for point in bbox]
+        x_coords = [point[0] for point in bbox]
         avg_y = sum(y_coords) / len(y_coords)
         relative_y = avg_y / img_height  # 0 = top, 1 = bottom
-        fragments.append((text, relative_y, conf))
+        relative_x0 = min(x_coords) / img_width  # left edge, 0 = left
+        relative_x1 = max(x_coords) / img_width  # right edge, 1 = right
+        fragments.append((text, relative_y, conf, relative_x0, relative_x1))
 
     return fragments
 
@@ -125,32 +133,46 @@ def extract_text(image_path):
     return " ".join(f[0] for f in fragments)
 
 
-def extract_amount_from_text(text, expected_amount=None):
+def extract_amount_from_text(text, expected_amount=None, fee_tiers=None):
     """
     Extract the payment amount from plain OCR text (no position info).
-    Since competition fees are fixed tiers (e.g. 600 or 800), this checks
-    for those specific known amounts after fixing common OCR digit/letter
-    confusions (e.g. 'o' misread for '0'). Falls back to a general numeric
-    pattern if no known tier amount is found.
+    Since competition fees are fixed tiers (Rs.600 to Rs.1150 in steps of
+    Rs.50, for 1-12 events — see FEE_TIERS), this checks for those specific
+    known amounts after fixing common OCR digit/letter confusions (e.g. 'o'
+    misread for '0'). Falls back to a general numeric pattern if no known
+    tier amount is found.
     """
     if not isinstance(text, str):
         return None
 
     text = text.lower()
 
-    # Fix common OCR confusions for o/0 within number-like sequences
-    text = re.sub(r"(\d)o(\d)", r"\g<1>0\g<2>", text)
-    text = text.replace("8oo", "800")
-    text = text.replace("80o", "800")
-    text = text.replace("o80", "080")
-    text = text.replace("6oo", "600")
-    text = text.replace("60o", "600")
-    text = text.replace("o60", "060")
+    # Strip thousands-separator commas (e.g. "1,000" -> "1000", "1,150" ->
+    # "1150") so the 4-digit tiers (1000/1050/1100/1150) match correctly.
+    text = re.sub(r"(\d),(\d{3}\b)", r"\1\2", text)
 
-    known_amounts = [600, 800]
-    if expected_amount in known_amounts:
-        known_amounts.remove(expected_amount)
-        known_amounts.insert(0, expected_amount)
+    # Fix common OCR confusions for o/0 within number-like sequences.
+    # Generalized (rather than hardcoded per-amount) so it works for every
+    # fee tier (600, 650, 700, ..., 1150), not just 600/800.
+    text = re.sub(r"(\d)o(\d)", r"\g<1>0\g<2>", text)  # e.g. "6o0" -> "600"
+    text = re.sub(r"(\d)oo\b", r"\g<1>00", text)  # e.g. "8oo" -> "800"
+    text = re.sub(r"(\d)o\b", r"\g<1>0", text)  # e.g. "65o" -> "650"
+    text = re.sub(r"\bo(\d\d)\b", r"0\g<1>", text)  # e.g. "o80" -> "080"
+
+    known_amounts = sorted(
+        set(int(amount) for amount in (fee_tiers or []))
+    )
+
+    if expected_amount is not None:
+        expected_amount = int(expected_amount)
+        if expected_amount not in known_amounts:
+            known_amounts.insert(0, expected_amount)
+        else:
+            known_amounts.remove(expected_amount)
+            known_amounts.insert(0, expected_amount)
+        if expected_amount in known_amounts:
+            known_amounts.remove(expected_amount)
+            known_amounts.insert(0, expected_amount)
 
     for amount in known_amounts:
         patterns = [
@@ -198,27 +220,129 @@ def strip_date_time_patterns(text):
     return text
 
 
-def extract_amount_from_fragments(fragments, expected_amount=None):
+# A genuine fee amount is at most 4 digits (max tier 1150), so anything
+# that resolves to LONG_NUMBER_MIN_DIGITS or more digits on the same line
+# is almost certainly a phone number, UPI reference, or transaction ID —
+# never a payment amount.
+LONG_NUMBER_MIN_DIGITS = 7
+
+# Max normalized horizontal gap (fraction of image width) between two
+# digit-only fragments for them to be considered part of the same number.
+LONG_NUMBER_MAX_GAP = 0.03
+
+# How close two fragments' relative_y must be to be treated as the same line
+LONG_NUMBER_Y_TOLERANCE = 0.015
+
+
+def filter_long_number_fragments(fragments):
+    """
+    Drop OCR fragments that are pieces of a long digit sequence — phone
+    numbers, UPI reference numbers, transaction IDs — before amount
+    matching runs. Payment app UIs often display these grouped into
+    chunks (e.g. "9876 543210" or "1234 5678 9012", card-number style),
+    so EasyOCR frequently returns each chunk as its own text fragment.
+    A single chunk can coincidentally equal a valid fee amount (e.g. a
+    reference number containing "1000"), so we can't just check each
+    fragment in isolation.
+
+    This groups fragments by visual line (similar relative_y), walks
+    each line left-to-right, and merges consecutive digit-only fragments
+    that sit close together horizontally. If a merged run totals
+    LONG_NUMBER_MIN_DIGITS or more digits, every fragment in that run is
+    dropped from consideration.
+    """
+    if not fragments:
+        return fragments
+
+    n = len(fragments)
+    used = [False] * n
+    rows = []
+    for i in range(n):
+        if used[i]:
+            continue
+        rel_y_i = fragments[i][1]
+        row = [i]
+        used[i] = True
+        for j in range(i + 1, n):
+            if used[j]:
+                continue
+            if abs(fragments[j][1] - rel_y_i) <= LONG_NUMBER_Y_TOLERANCE:
+                row.append(j)
+                used[j] = True
+        rows.append(row)
+
+    drop_indices = set()
+    for row in rows:
+        row_sorted = sorted(row, key=lambda idx: fragments[idx][3])  # by x0
+
+        run = []
+        run_digits = 0
+        prev_x1 = None
+
+        def flush():
+            if run_digits >= LONG_NUMBER_MIN_DIGITS:
+                drop_indices.update(run)
+
+        for idx in row_sorted:
+            text = fragments[idx][0]
+            x0 = fragments[idx][3]
+            x1 = fragments[idx][4]
+            stripped = text.replace(" ", "").replace(",", "").replace("-", "")
+            is_digitish = stripped.isdigit() and len(stripped) > 0
+            gap_ok = prev_x1 is None or (x0 - prev_x1) <= LONG_NUMBER_MAX_GAP
+
+            if is_digitish and gap_ok and run:
+                run.append(idx)
+                run_digits += len(stripped)
+            else:
+                flush()
+                run = [idx] if is_digitish else []
+                run_digits = len(stripped) if is_digitish else 0
+
+            prev_x1 = x1
+        flush()
+
+    return [f for i, f in enumerate(fragments) if i not in drop_indices]
+
+
+def extract_amount_from_fragments(fragments, expected_amount=None,fee_tiers=None):
     """
     Extract the amount using position-weighted fragments. Prioritizes
-    known fee tiers (600/800) found in the TOP 50% of the image (amount
-    is rarely below this point, where transaction IDs/timestamps/bank
-    details sit), falling back to looser matching only if nothing is
-    found there.
+    known fee tiers (Rs.600-Rs.1150 in steps of Rs.50, for 1-12 events —
+    see FEE_TIERS) found in the TOP 50% of the image (amount is rarely
+    below this point, where transaction IDs/timestamps/bank details sit),
+    falling back to looser matching only if nothing is found there.
     """
     if not fragments:
         return None
 
-    known_amounts = [600, 800]
-    if expected_amount in known_amounts:
-        known_amounts.remove(expected_amount)
+    # Drop fragments that are pieces of a long digit run (phone numbers,
+    # UPI reference/transaction IDs) before matching, so a coincidental
+    # 4-digit chunk from one of those can't be mistaken for the fee amount.
+    fragments = filter_long_number_fragments(fragments)
+    if not fragments:
+        return None
+
+    known_amounts = sorted(
+        set(int(amount) for amount in (fee_tiers or []))
+    )
+
+    if expected_amount is not None:
+        expected_amount = int(expected_amount)
+        if expected_amount in known_amounts:
+            known_amounts.remove(expected_amount)
+
         known_amounts.insert(0, expected_amount)
 
     def clean(text):
         text = text.lower()
+        # Strip thousands-separator commas (e.g. "1,150" -> "1150") so the
+        # 4-digit tiers (1000/1050/1100/1150) match correctly.
+        text = re.sub(r"(\d),(\d{3}\b)", r"\1\2", text)
+        # Generalized o/0 OCR-confusion fixes covering every fee tier
         text = re.sub(r"(\d)o(\d)", r"\g<1>0\g<2>", text)
-        text = text.replace("8oo", "800").replace("80o", "800")
-        text = text.replace("6oo", "600").replace("60o", "600")
+        text = re.sub(r"(\d)oo\b", r"\g<1>00", text)  # e.g. "8oo" -> "800"
+        text = re.sub(r"(\d)o\b", r"\g<1>0", text)  # e.g. "65o" -> "650"
         return text
 
     def standalone_match(cleaned_text, amount):
@@ -247,7 +371,7 @@ def extract_amount_from_fragments(fragments, expected_amount=None):
         return False
 
     # Pass 1 — known tiers, only in top 50% of image, as standalone numbers
-    for text, rel_y, conf in fragments:
+    for text, rel_y, conf, x0, x1 in fragments:
         if rel_y > 0.50:
             continue
         cleaned = clean(text)
@@ -256,7 +380,7 @@ def extract_amount_from_fragments(fragments, expected_amount=None):
                 return float(amount)
 
     # Pass 2 — known tiers in top 70%, still standalone (slightly wider net)
-    for text, rel_y, conf in fragments:
+    for text, rel_y, conf, x0, x1 in fragments:
         if rel_y > 0.70:
             continue
         cleaned = clean(text)
@@ -274,10 +398,14 @@ def extract_amount_from_fragments(fragments, expected_amount=None):
     # with date/time patterns stripped out first to avoid misreading
     # a time like '10.27 PM' as a payment amount
     full_text_no_dates = strip_date_time_patterns(full_text)
-    return extract_amount_from_text(full_text_no_dates, expected_amount)
+    return extract_amount_from_text(
+        full_text_no_dates,
+        expected_amount=expected_amount,
+        fee_tiers=fee_tiers
+    )
 
 
-def read_amount_from_screenshot(image_path, expected_amount=None):
+def read_amount_from_screenshot(image_path, expected_amount=None,fee_tiers=None):
     """
     Runs preprocessing + EasyOCR on the screenshot and extracts the amount,
     using vertical position of text to prioritize matches near the top
@@ -290,7 +418,7 @@ def read_amount_from_screenshot(image_path, expected_amount=None):
     except Exception as e:
         return {"amount": None, "confidence": "low", "notes": f"OCR failed: {e}"}
 
-    amount = extract_amount_from_fragments(fragments, expected_amount=expected_amount)
+    amount = extract_amount_from_fragments(fragments, expected_amount=expected_amount,fee_tiers=fee_tiers)
 
     if amount is None:
         return {
@@ -307,7 +435,7 @@ def read_amount_from_screenshot(image_path, expected_amount=None):
 # ──────────────────────────────────────────────
 
 
-def verify_payment_screenshot(person_key, drive_links, expected_amount):
+def verify_payment_screenshot(person_key, drive_links, expected_amount,fee_tiers=None):
     """
     person_key: unique identifier (wca_id or name) used as cache key
     drive_links: list of Google Drive share links (handles split payments)
@@ -316,10 +444,30 @@ def verify_payment_screenshot(person_key, drive_links, expected_amount):
     Returns a dict with verification result. Sums amounts across all screenshots.
     """
     cache = load_results_cache()
+    fee_tiers = sorted(
+        set(int(amount) for amount in (fee_tiers or []))
+    )
 
+    # Cache is valid only if the expected fee, screenshot links and fee tiers
+    # are unchanged.
+    cache_signature = json.dumps({
+        "expected_amount": expected_amount,
+        "drive_links": list(drive_links or []),
+        "fee_tiers": fee_tiers
+    }, sort_keys=True)
     # Already verified before? Return cached result instantly.
-    if person_key in cache:
-        cached = dict(cache[person_key])
+    # Reuse cached results only when the configuration and screenshots match.
+    cached_entry = cache.get(person_key)
+
+    if (
+        isinstance(cached_entry, dict)
+        and cached_entry.get("_signature") == cache_signature
+    ):
+        cached = {
+            key: value
+            for key, value in cached_entry.items()
+            if key != "_signature"
+        }
         cached["from_cache"] = True
         return cached
 
@@ -348,7 +496,7 @@ def verify_payment_screenshot(person_key, drive_links, expected_amount):
             continue
 
         ocr_result = read_amount_from_screenshot(
-            local_path, expected_amount=expected_amount
+            local_path, expected_amount=expected_amount,fee_tiers=fee_tiers
         )
         amount = ocr_result.get("amount")
         confidence = ocr_result.get("confidence", "low")
@@ -397,7 +545,10 @@ def verify_payment_screenshot(person_key, drive_links, expected_amount):
         "status": status,
     }
 
-    cache[person_key] = result
+    cache[person_key] = {
+        **result,
+        "_signature": cache_signature
+    }
     save_results_cache(cache)
 
     return {**result, "from_cache": False}
@@ -409,7 +560,7 @@ def verify_payment_screenshot(person_key, drive_links, expected_amount):
 
 
 def verify_all_screenshots(
-    matched_df, screenshot_links_column="screenshot_links", progress_callback=None
+    matched_df, screenshot_links_column="screenshot_links", progress_callback=None, fee_tiers=None
 ):
     """
     matched_df must have: wca_id, name, expected_amount, screenshot_links_column (list of links)
@@ -423,7 +574,7 @@ def verify_all_screenshots(
         drive_links = getattr(row, screenshot_links_column, None) or []
         expected = getattr(row, "expected_amount", 0)
 
-        result = verify_payment_screenshot(person_key, drive_links, expected)
+        result = verify_payment_screenshot(person_key, drive_links, expected, fee_tiers=fee_tiers)
 
         results.append({
             "name": getattr(row, "name"),
